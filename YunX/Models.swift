@@ -2,9 +2,11 @@ import Foundation
 
 // MARK: - 平台
 
-enum PanPlatform: String, CaseIterable, Codable {
+enum PanPlatform: String, CaseIterable, Codable, Identifiable {
     case quark
     case uc
+
+    var id: String { rawValue }
 
     var displayName: String {
         switch self {
