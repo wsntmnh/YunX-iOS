@@ -9,7 +9,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "=== Build unit tests (compile check; no simulator on this runner) ==="
-xcodebuild build-for-testing -project YunX.xcodeproj \
+mkdir -p build
+if ! xcodebuild build-for-testing -project YunX.xcodeproj \
   -scheme YunX \
   -configuration Debug \
   -sdk iphoneos \
@@ -17,7 +18,12 @@ xcodebuild build-for-testing -project YunX.xcodeproj \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
-  | tail -30
+  > build/test-build.log 2>&1; then
+  echo "❌ 测试编译失败，错误如下："
+  grep -B3 -A8 -E "error:" build/test-build.log | head -150
+  exit 1
+fi
+tail -5 build/test-build.log
 
 echo "=== Build (unsigned app bundle, Release) ==="
 xcodebuild -project YunX.xcodeproj \
