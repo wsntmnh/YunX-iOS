@@ -131,7 +131,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func retry(taskId: UUID) {
-        guard let task = tasks.first(where: { $0.id == taskId }) else { return }
+        guard tasks.contains(where: { $0.id == taskId }) else { return }
         update(taskId: taskId) { $0.state = .downloading; $0.errorMessage = nil; $0.downloadUrl = nil }
         start(taskId: taskId)
     }
@@ -154,7 +154,8 @@ final class DownloadManager: ObservableObject {
 
     private func start(taskId: UUID) {
         let job = Task { [weak self] in
-            await self?.runDownload(taskId: taskId)
+            guard let self = self else { return }
+            await self.runDownload(taskId: taskId)
         }
         running[taskId] = job
     }
@@ -238,43 +239,41 @@ final class DownloadManager: ObservableObject {
             request.setValue("bytes=\(downloaded)-", forHTTPHeaderField: "Range")
         }
 
-        let session = URLSession(configuration: .ephemeral)
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            if code == 412 || code == 403 {
-                throw PanError.server("下载被拒绝（令牌过期），请重试", code: code)
-            }
-            throw PanError.network("下载失败（HTTP \(code)）")
-        }
         guard let handle = try? FileHandle(forWritingTo: dest) else {
             throw PanError.network("无法写入本地文件")
         }
         defer { try? handle.close() }
         try handle.seekToEnd()
 
-        var windowStart = Date()
-        var windowBytes: Int64 = 0
-        for try await chunk in bytes {
-            try Task.checkCancellation()
-            try handle.write(contentsOf: chunk)
-            downloaded += Int64(chunk.count)
-            windowBytes += Int64(chunk.count)
-            let now = Date()
-            let elapsed = now.timeIntervalSince(windowStart)
-            if elapsed >= 1.0 {
-                let speed = Double(windowBytes) / elapsed
-                speeds[taskId] = speed
-                windowStart = now
-                windowBytes = 0
-                update(taskId: taskId) { $0.downloaded = downloaded }
+        // URLSession.bytes 按字节迭代太慢，改用 DataTask + delegate 按数据块写文件
+        let delegate = FileDownloadDelegate(handle: handle, initialBytes: downloaded)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let urlTask = session.dataTask(with: request)
+        delegate.onProgress = { [weak self] received, speed in
+            Task { @MainActor in
+                self?.speeds[taskId] = speed
+                self?.update(taskId: taskId) { $0.downloaded = received }
             }
         }
-        update(taskId: taskId) { $0.downloaded = downloaded }
-        if task.size > 0 && downloaded < task.size {
-            throw PanError.network("下载不完整，已下载 \(formatBytes(downloaded))，共 \(formatBytes(task.size))")
+        let finalBytes: Int64 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int64, Error>) in
+                delegate.completion = { result in
+                    switch result {
+                    case .success(let bytes): cont.resume(returning: bytes)
+                    case .failure(let error): cont.resume(throwing: error)
+                    }
+                }
+                urlTask.resume()
+            }
+        } onCancel: {
+            urlTask.cancel()
         }
-        update(taskId: taskId) { $0.downloaded = downloaded; $0.state = .completed; $0.errorMessage = nil }
+        session.finishTasksAndInvalidate()
+        update(taskId: taskId) { $0.downloaded = finalBytes }
+        if task.size > 0 && finalBytes < task.size {
+            throw PanError.network("下载不完整，已下载 \(formatBytes(finalBytes))，共 \(formatBytes(task.size))")
+        }
+        update(taskId: taskId) { $0.downloaded = finalBytes; $0.state = .completed; $0.errorMessage = nil }
         saveTasks()
     }
 
@@ -322,5 +321,97 @@ final class DownloadManager: ObservableObject {
         guard let data = try? Data(contentsOf: tasksFileURL()),
               let decoded = try? JSONDecoder().decode([DownloadTask].self, from: data) else { return }
         tasks = decoded
+    }
+}
+
+// MARK: - 文件下载 delegate
+
+/// URLSessionDataDelegate：收到数据块就追加写文件，节流上报进度（约 1 秒一次）。
+/// 处理 Range 的几种响应：206 续传；200 表示服务端忽略了 Range，从头覆盖；
+/// 416 表示已下完；412/403 是令牌过期。
+private final class FileDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let handle: FileHandle
+    private(set) var received: Int64
+    var onProgress: ((Int64, Double) -> Void)?
+    var completion: ((Result<Int64, Error>) -> Void)?
+
+    private var responseError: Error?
+    private var windowStart = Date()
+    private var windowBytes: Int64 = 0
+    private var finished = false
+
+    init(handle: FileHandle, initialBytes: Int64) {
+        self.handle = handle
+        self.received = initialBytes
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            responseError = PanError.network("下载失败（无响应）")
+            completionHandler(.cancel)
+            return
+        }
+        switch http.statusCode {
+        case 200...299:
+            if http.statusCode == 200 && received > 0 {
+                // 服务端忽略了 Range：清空已写部分，从头开始
+                try? handle.truncate(atOffset: 0)
+                try? handle.seek(toOffset: 0)
+                received = 0
+            }
+            completionHandler(.allow)
+        case 416:
+            // Range 已满足（本地已下完），直接算完成
+            finish(with: .success(received))
+            completionHandler(.cancel)
+        case 412, 403:
+            responseError = PanError.server("下载被拒绝（令牌过期），请重试", code: http.statusCode)
+            completionHandler(.cancel)
+        default:
+            responseError = PanError.network("下载失败（HTTP \(http.statusCode)）")
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            responseError = PanError.network("写入本地文件失败")
+            dataTask.cancel()
+            return
+        }
+        received += Int64(data.count)
+        windowBytes += Int64(data.count)
+        let now = Date()
+        let elapsed = now.timeIntervalSince(windowStart)
+        if elapsed >= 1.0 {
+            onProgress?(received, Double(windowBytes) / elapsed)
+            windowStart = now
+            windowBytes = 0
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let responseError = responseError {
+            finish(with: .failure(responseError))
+            return
+        }
+        if let error = error {
+            if (error as? URLError)?.code == .cancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(error))
+            }
+            return
+        }
+        finish(with: .success(received))
+    }
+
+    private func finish(with result: Result<Int64, Error>) {
+        guard !finished else { return }
+        finished = true
+        onProgress?(received, 0)
+        completion?(result)
     }
 }
