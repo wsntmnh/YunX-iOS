@@ -168,10 +168,10 @@ struct AudioPreviewView: View {
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-            guard let player = player else { return }
-            currentTime = CMTimeGetSeconds(player.currentTime())
+            guard let player = self.player else { return }
+            self.currentTime = CMTimeGetSeconds(player.currentTime())
             if let item = player.currentItem, item.duration.isNumeric {
-                duration = CMTimeGetSeconds(item.duration)
+                self.duration = CMTimeGetSeconds(item.duration)
             }
         }
     }
