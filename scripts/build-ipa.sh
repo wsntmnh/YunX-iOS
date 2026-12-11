@@ -45,6 +45,10 @@ fi
 mkdir -p build/Payload
 rm -rf build/Payload/YunX.app
 cp -R "$APP_PATH" build/Payload/
+# Xcode 26 的生成式 Info.plist 会丢掉 UIFileSharingEnabled（同项目的
+# LSSupportsOpeningDocumentsInPlace 能正常生成），这里用 plutil 补回，
+# 保持二进制格式不变，让下载文件能在“文件”App 和访达文件共享里看到。
+/usr/bin/plutil -insert UIFileSharingEnabled -bool YES build/Payload/YunX.app/Info.plist
 cd build
 rm -f YunX-iOS-unsigned.ipa
 zip -qr YunX-iOS-unsigned.ipa Payload
